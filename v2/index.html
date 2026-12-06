@@ -175,13 +175,12 @@
 </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/upng-js@2.1.0/UPNG.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.6/dist/ffmpeg.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.2/build/mp4-muxer.js"></script>
   <script id="ce-still-encoder">
-/* Stills encoder pool: MozJPEG (@jsquash/jpeg@1.6.0) + libwebp (@jsquash/webp@1.5.0)
+/* Stills encoder pool: MozJPEG (@jsquash/jpeg@1.6.0), libwebp (@jsquash/webp@1.5.0),
+   OxiPNG (@jsquash/oxipng@2.3.0), @jsquash/png@3.1.1, image-q@4.0.0 (MIT/Apache-2.0).
    Runs in a 2-worker Blob pool using pinned cdn.jsdelivr.net URLs in both hosted and built-in modes. */
 (function (global) {
   const POOL_SIZE = 2;
@@ -191,6 +190,11 @@
   const WEBP_SIMD_WASM = 'https://cdn.jsdelivr.net/npm/@jsquash/webp@1.5.0/codec/enc/webp_enc_simd.wasm';
   const WEBP_JS = 'https://cdn.jsdelivr.net/npm/@jsquash/webp@1.5.0/codec/enc/webp_enc.js';
   const WEBP_WASM = 'https://cdn.jsdelivr.net/npm/@jsquash/webp@1.5.0/codec/enc/webp_enc.wasm';
+  const OXIPNG_JS = 'https://cdn.jsdelivr.net/npm/@jsquash/oxipng@2.3.0/codec/pkg/squoosh_oxipng.js';
+  const OXIPNG_WASM = 'https://cdn.jsdelivr.net/npm/@jsquash/oxipng@2.3.0/codec/pkg/squoosh_oxipng_bg.wasm';
+  const PNG_DEC_JS = 'https://cdn.jsdelivr.net/npm/@jsquash/png@3.1.1/codec/pkg/squoosh_png.js';
+  const PNG_DEC_WASM = 'https://cdn.jsdelivr.net/npm/@jsquash/png@3.1.1/codec/pkg/squoosh_png_bg.wasm';
+  const IMAGEQ_JS = 'https://cdn.jsdelivr.net/npm/image-q@4.0.0/dist/esm/image-q.mjs';
 
   function detectSimd() {
     try {
@@ -198,6 +202,14 @@
     } catch (e) { return false; }
   }
   const USE_SIMD = detectSimd();
+
+  const MODULES = {
+    MOZ: { jsUrl: MOZ_JS, wasmUrl: MOZ_WASM },
+    WEBP: USE_SIMD ? { jsUrl: WEBP_SIMD_JS, wasmUrl: WEBP_SIMD_WASM } : { jsUrl: WEBP_JS, wasmUrl: WEBP_WASM },
+    OXIPNG: { jsUrl: OXIPNG_JS, wasmUrl: OXIPNG_WASM },
+    PNG_DEC: { jsUrl: PNG_DEC_JS, wasmUrl: PNG_DEC_WASM },
+    IMAGEQ: { jsUrl: IMAGEQ_JS, wasmUrl: null }
+  };
 
   const wasmCache = {};
   function fetchWasmOnce(url) {
@@ -210,10 +222,17 @@
     return wasmCache[url];
   }
 
-  function codecSpec(fmt) {
-    if (fmt === 'JPG') return { jsUrl: MOZ_JS, wasmUrl: MOZ_WASM };
-    if (fmt === 'WEBP') return USE_SIMD ? { jsUrl: WEBP_SIMD_JS, wasmUrl: WEBP_SIMD_WASM } : { jsUrl: WEBP_JS, wasmUrl: WEBP_WASM };
+  function neededModules(fmt, hasPngBuf) {
+    if (fmt === 'JPG') return ['MOZ'];
+    if (fmt === 'WEBP') return hasPngBuf ? ['WEBP', 'PNG_DEC'] : ['WEBP'];
+    if (fmt === 'PNG') return ['OXIPNG', 'PNG_DEC', 'IMAGEQ'];
     throw new Error('Unsupported worker format: ' + fmt);
+  }
+
+  function readPngDims(u8) {
+    if (u8.byteLength < 24) return { width: 0, height: 0 };
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    return { width: dv.getUint32(16, false), height: dv.getUint32(20, false) };
   }
 
   const WORKER_CODE = `
@@ -231,15 +250,29 @@
       alpha_quality: 100, lossless: 0, exact: 0, image_hint: 0, emulate_jpeg_size: 0, thread_level: 0,
       low_memory: 0, near_lossless: 100, use_delta_palette: 0, use_sharp_yuv: 1
     };
+    const PNG_LADDER = [24, 32, 48, 64, 96, 128, 192];
 
-    function ensureMod(fmt, jsUrl, wasmBuf) {
-      if (!mods[fmt]) {
-        mods[fmt] = (async () => {
-          const factory = (await import(jsUrl)).default;
-          return await factory({ noInitialRun: true, wasmBinary: wasmBuf });
-        })().catch((err) => { delete mods[fmt]; throw err; });
+    function ensureMod(key, info) {
+      if (!mods[key]) {
+        mods[key] = (async () => {
+          const ns = await import(info.jsUrl);
+          if (key === 'MOZ' || key === 'WEBP') {
+            return await ns.default({ noInitialRun: true, wasmBinary: info.wasmBuf });
+          }
+          if (key === 'OXIPNG' || key === 'PNG_DEC') {
+            await ns.default(info.wasmBuf);
+            return ns;
+          }
+          return ns;
+        })().catch((err) => { delete mods[key]; throw err; });
       }
-      return mods[fmt];
+      return mods[key];
+    }
+
+    function readPngDims(u8) {
+      if (u8.byteLength < 24) return { width: 0, height: 0 };
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      return { width: dv.getUint32(16, false), height: dv.getUint32(20, false) };
     }
 
     function flattenOntoWhite(rgba) {
@@ -266,7 +299,7 @@
       return out;
     }
 
-    async function decodePngInWorker(pngBuf, paintWhite) {
+    async function decodePngOnCanvas(pngBuf, paintWhite) {
       const bmp = await createImageBitmap(new Blob([pngBuf], { type: 'image/png' }));
       const width = bmp.width, height = bmp.height;
       const oc = new OffscreenCanvas(width, height);
@@ -280,91 +313,287 @@
       return { rgba: ctx.getImageData(0, 0, width, height).data, width, height };
     }
 
-    self.onmessage = async (ev) => {
-      const { jobId, fmt, kb, skip, jsUrl, wasmBuf, pngBuf, rgbaBuf, width: inW, height: inH } = ev.data;
-      try {
-        const mod = await ensureMod(fmt, jsUrl, wasmBuf);
-        let pixels, width, height;
-        if (pngBuf) {
-          const dec = await decodePngInWorker(pngBuf, fmt === 'JPG');
-          pixels = fmt === 'JPG' ? flattenOntoWhite(dec.rgba) : dec.rgba;
-          width = dec.width; height = dec.height;
+    // Canonicalize invisible alpha=0 pixels to (0,0,0,0) and stride-sample up to 160k pixels for WuQuant.
+    function prepareRgbaAndSample(imgQ, rawRgba, width, height) {
+      const cleanRgba = new Uint8ClampedArray(rawRgba.length);
+      let hasZeroAlpha = false;
+      for (let i = 0; i < rawRgba.length; i += 4) {
+        const a = rawRgba[i + 3];
+        if (a === 0) {
+          hasZeroAlpha = true;
         } else {
-          const raw = new Uint8Array(rgbaBuf);
-          pixels = fmt === 'JPG' ? flattenOntoWhite(raw) : raw;
-          width = inW; height = inH;
+          cleanRgba[i] = rawRgba[i];
+          cleanRgba[i + 1] = rawRgba[i + 1];
+          cleanRgba[i + 2] = rawRgba[i + 2];
+          cleanRgba[i + 3] = a;
         }
-
-        const stepProg = (step, est) => self.postMessage({ jobId, type: 'progress', p: Math.min(0.95, step / est) });
-
-        if (skip) {
-          stepProg(1, 2);
-          const view = fmt === 'JPG'
-            ? mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: 92, chroma_subsample: 1 }))
-            : mod.encode(pixels, width, height, Object.assign({}, WEBP_BASE, { quality: 92 }));
-          if (!view) throw new Error('Encoding failed');
-          const out = new Uint8Array(view);
-          self.postMessage({ jobId, type: 'done', fit: true, bytes: out.buffer, q: 92, chroma: fmt === 'JPG' ? '444' : '420', steps: 1, width, height }, [out.buffer]);
-          return;
+      }
+      const total = width * height;
+      let samplePc;
+      if (total <= 160000) {
+        samplePc = imgQ.utils.PointContainer.fromUint8Array(cleanRgba, width, height);
+      } else {
+        const step = Math.max(2, Math.floor(Math.sqrt(total / 160000)));
+        const sw = Math.floor(width / step), sh = Math.floor(height / step);
+        const sub = new Uint8Array(sw * sh * 4);
+        let k = 0;
+        for (let y = 0; y < sh; y++) {
+          const sy = y * step;
+          for (let x = 0; x < sw; x++) {
+            const si = (sy * width + x * step) * 4;
+            sub[k++] = cleanRgba[si]; sub[k++] = cleanRgba[si + 1]; sub[k++] = cleanRgba[si + 2]; sub[k++] = cleanRgba[si + 3];
+          }
         }
+        samplePc = imgQ.utils.PointContainer.fromUint8Array(sub, sw, sh);
+      }
+      return { cleanRgba, hasZeroAlpha, samplePc };
+    }
 
-        const maxBytes = Math.floor(kb * 1000);
-        let steps = 0;
+    function fastDither(rgba, width, height, palU8, baseDither, hasZeroAlpha) {
+      const nPal = palU8.length >> 2;
+      const pR = new Int32Array(nPal), pG = new Int32Array(nPal), pB = new Int32Array(nPal), pA = new Int32Array(nPal);
+      const pmR = new Int32Array(nPal), pmG = new Int32Array(nPal), pmB = new Int32Array(nPal);
+      let zeroIdx = -1, minA = 256;
+      for (let i = 0; i < nPal; i++) {
+        const r = palU8[i * 4], g = palU8[i * 4 + 1], b = palU8[i * 4 + 2], a = palU8[i * 4 + 3];
+        pR[i] = r; pG[i] = g; pB[i] = b; pA[i] = a;
+        pmR[i] = (r * a + 127) / 255 | 0;
+        pmG[i] = (g * a + 127) / 255 | 0;
+        pmB[i] = (b * a + 127) / 255 | 0;
+        if (hasZeroAlpha && a < minA) { minA = a; zeroIdx = i; }
+      }
+      if (zeroIdx >= 0) {
+        pR[zeroIdx] = 0; pG[zeroIdx] = 0; pB[zeroIdx] = 0; pA[zeroIdx] = 0;
+        pmR[zeroIdx] = 0; pmG[zeroIdx] = 0; pmB[zeroIdx] = 0;
+      }
 
-        if (fmt === 'JPG') {
-          // Rule: try 4:4:4 first; if q >= 80 fits, binary-search 80..100 in 4:4:4; else binary-search 1..100 in 4:2:0.
-          const v80 = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: 80, chroma_subsample: 1 }));
-          steps++; stepProg(steps, 8);
-          if (v80 && v80.byteLength <= maxBytes) {
-            let best = new Uint8Array(v80), bestQ = 80, lo = 81, hi = 100;
-            while (lo <= hi) {
-              const q = (lo + hi) >> 1;
-              const v = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: q, chroma_subsample: 1 }));
-              steps++; stepProg(steps, 7);
-              if (v && v.byteLength <= maxBytes) { best = new Uint8Array(v); bestQ = q; lo = q + 1; }
-              else hi = q - 1;
+      const CACHE_MASK = 65535;
+      const cacheTag = new Uint32Array(65536);
+      const cacheIdx = new Uint16Array(65536);
+      const out = new Uint8ClampedArray(width * height * 4);
+      const rowLen = (width + 2) * 4;
+      let errCur = new Float32Array(rowLen);
+      let errNext = new Float32Array(rowLen);
+
+      for (let y = 0; y < height; y++) {
+        errNext.fill(0);
+        const serp = (y & 1) === 1;
+        const xStart = serp ? width - 1 : 0;
+        const xEnd = serp ? -1 : width;
+        const xStep = serp ? -1 : 1;
+        for (let x = xStart; x !== xEnd; x += xStep) {
+          const px = (y * width + x) * 4;
+          const ex = (x + 1) * 4;
+          const origR = rgba[px], origG = rgba[px + 1], origB = rgba[px + 2], origA = rgba[px + 3];
+          if (origA === 0 && zeroIdx >= 0) {
+            out[px] = 0; out[px + 1] = 0; out[px + 2] = 0; out[px + 3] = 0;
+            continue;
+          }
+          const dScale = origA < 245 ? baseDither * 0.5 : baseDither;
+          let r = origR + errCur[ex];
+          let g = origG + errCur[ex + 1];
+          let b = origB + errCur[ex + 2];
+          let a = origA + errCur[ex + 3];
+          r = r < 0 ? 0 : r > 255 ? 255 : (r + 0.5 | 0);
+          g = g < 0 ? 0 : g > 255 ? 255 : (g + 0.5 | 0);
+          b = b < 0 ? 0 : b > 255 ? 255 : (b + 0.5 | 0);
+          a = a < 0 ? 0 : a > 255 ? 255 : (a + 0.5 | 0);
+
+          const key = ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+          const tag = (key + 1) >>> 0 || 1;
+          const slot = ((key * 2654435761) >>> 16) & CACHE_MASK;
+          let best = 0;
+          if (cacheTag[slot] === tag) {
+            best = cacheIdx[slot];
+          } else {
+            const mr = (r * a + 127) / 255 | 0;
+            const mg = (g * a + 127) / 255 | 0;
+            const mb = (b * a + 127) / 255 | 0;
+            let minD = 0x7fffffff;
+            for (let i = 0; i < nPal; i++) {
+              const dr = mr - pmR[i], dg = mg - pmG[i], db = mb - pmB[i], da = a - pA[i];
+              const d = dr * dr * 2 + dg * dg * 4 + db * db + da * da * 6;
+              if (d < minD) { minD = d; best = i; if (d === 0) break; }
             }
-            self.postMessage({ jobId, type: 'done', fit: true, bytes: best.buffer, q: bestQ, chroma: '444', steps, width, height }, [best.buffer]);
-            return;
+            cacheTag[slot] = tag;
+            cacheIdx[slot] = best;
           }
-          let best = null, bestQ = null, minBytes = Infinity, lo = 1, hi = 100;
-          while (lo <= hi) {
-            const q = (lo + hi) >> 1;
-            const v = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: q, chroma_subsample: 2 }));
-            steps++; stepProg(steps, 9);
-            if (v && v.byteLength < minBytes) minBytes = v.byteLength;
-            if (v && v.byteLength <= maxBytes) { best = new Uint8Array(v); bestQ = q; lo = q + 1; }
-            else hi = q - 1;
+          const qr = pR[best], qg = pG[best], qb = pB[best], qa = pA[best];
+          out[px] = qr; out[px + 1] = qg; out[px + 2] = qb; out[px + 3] = qa;
+          if (dScale > 0) {
+            const er = (origR - qr) * dScale, eg = (origG - qg) * dScale, eb = (origB - qb) * dScale, ea = (origA - qa) * dScale;
+            if (er * er + eg * eg + eb * eb + ea * ea > 2) {
+              const f1 = ex + xStep * 4, nPrev = ex - xStep * 4, nMid = ex, nNext = ex + xStep * 4;
+              errCur[f1]     += er * 0.4375; errCur[f1 + 1]     += eg * 0.4375; errCur[f1 + 2]     += eb * 0.4375; errCur[f1 + 3]     += ea * 0.4375;
+              errNext[nPrev] += er * 0.1875; errNext[nPrev + 1] += eg * 0.1875; errNext[nPrev + 2] += eb * 0.1875; errNext[nPrev + 3] += ea * 0.1875;
+              errNext[nMid]  += er * 0.3125; errNext[nMid + 1]  += eg * 0.3125; errNext[nMid + 2]  += eb * 0.3125; errNext[nMid + 3]  += ea * 0.3125;
+              errNext[nNext] += er * 0.0625; errNext[nNext + 1] += eg * 0.0625; errNext[nNext + 2] += eb * 0.0625; errNext[nNext + 3] += ea * 0.0625;
+            }
           }
-          if (!best) {
-            self.postMessage({ jobId, type: 'done', fit: false, smallestBytes: minBytes, smallestKB: Math.ceil(minBytes / 1000), chroma: '420', steps, width, height });
-            return;
+        }
+        const tmp = errCur; errCur = errNext; errNext = tmp;
+      }
+      return out;
+    }
+
+    function encodeJpg(mod, pixels, width, height, maxBytes, skip, stepProg) {
+      if (skip) {
+        stepProg(1, 2);
+        const view = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: 92, chroma_subsample: 1 }));
+        if (!view) throw new Error('Encoding failed');
+        const out = new Uint8Array(view);
+        return { fit: true, bytes: out.buffer, q: 92, chroma: '444', steps: 1, width, height };
+      }
+      let steps = 0;
+      // Rule: try 4:4:4 first; if q >= 80 fits, binary-search 80..100 in 4:4:4; else binary-search 1..100 in 4:2:0.
+      const v80 = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: 80, chroma_subsample: 1 }));
+      steps++; stepProg(steps, 8);
+      if (v80 && v80.byteLength <= maxBytes) {
+        let best = new Uint8Array(v80), bestQ = 80, lo = 81, hi = 100;
+        while (lo <= hi) {
+          const q = (lo + hi) >> 1;
+          const v = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: q, chroma_subsample: 1 }));
+          steps++; stepProg(steps, 7);
+          if (v && v.byteLength <= maxBytes) { best = new Uint8Array(v); bestQ = q; lo = q + 1; }
+          else hi = q - 1;
+        }
+        return { fit: true, bytes: best.buffer, q: bestQ, chroma: '444', steps, width, height };
+      }
+      let best = null, bestQ = null, minBytes = Infinity, lo = 1, hi = 100;
+      while (lo <= hi) {
+        const q = (lo + hi) >> 1;
+        const v = mod.encode(pixels, width, height, Object.assign({}, MOZ_BASE, { quality: q, chroma_subsample: 2 }));
+        steps++; stepProg(steps, 9);
+        if (v && v.byteLength < minBytes) minBytes = v.byteLength;
+        if (v && v.byteLength <= maxBytes) { best = new Uint8Array(v); bestQ = q; lo = q + 1; }
+        else hi = q - 1;
+      }
+      if (!best) return { fit: false, smallestBytes: minBytes, smallestKB: Math.ceil(minBytes / 1000), chroma: '420', steps, width, height };
+      return { fit: true, bytes: best.buffer, q: bestQ, chroma: '420', steps, width, height };
+    }
+
+    function encodeWebp(mod, pixels, width, height, maxBytes, skip, stepProg) {
+      if (skip) {
+        stepProg(1, 2);
+        const view = mod.encode(pixels, width, height, Object.assign({}, WEBP_BASE, { quality: 92 }));
+        if (!view) throw new Error('Encoding failed');
+        const out = new Uint8Array(view);
+        return { fit: true, bytes: out.buffer, q: 92, chroma: '420', steps: 1, width, height };
+      }
+      let best = null, bestQ = null, minBytes = Infinity, steps = 0, lo = 1, hi = 100;
+      while (lo <= hi) {
+        const q = (lo + hi) >> 1;
+        const v = mod.encode(pixels, width, height, Object.assign({}, WEBP_BASE, { quality: q }));
+        steps++; stepProg(steps, 8);
+        if (v && v.byteLength < minBytes) minBytes = v.byteLength;
+        if (v && v.byteLength <= maxBytes) { best = new Uint8Array(v); bestQ = q; lo = q + 1; }
+        else hi = q - 1;
+      }
+      if (!best) return { fit: false, smallestBytes: minBytes, smallestKB: Math.ceil(minBytes / 1000), chroma: '420', steps, width, height };
+      return { fit: true, bytes: best.buffer, q: bestQ, chroma: '420', steps, width, height };
+    }
+
+    function encodePng(oxiMod, pngDec, imgQ, pngBuf, rgbaBuf, inW, inH, maxBytes, skip, stepProg) {
+      if (skip) {
+        stepProg(1, 2);
+        const raw = new Uint8ClampedArray(rgbaBuf);
+        const out = new Uint8Array(oxiMod.optimise_raw(raw, inW, inH, 2, false, true));
+        return { fit: true, bytes: out.buffer, q: null, colors: null, mode: 'lossless', chroma: 'lossless', steps: 1, width: inW, height: inH };
+      }
+      const pngU8 = pngBuf ? new Uint8Array(pngBuf) : null;
+      const lossless = pngU8
+        ? oxiMod.optimise(pngU8, 2, false, true)
+        : oxiMod.optimise_raw(new Uint8ClampedArray(rgbaBuf), inW, inH, 2, false, true);
+      let steps = 1;
+      stepProg(steps, 6);
+      const dims = pngU8 ? readPngDims(pngU8) : { width: inW, height: inH };
+      if (lossless.byteLength <= maxBytes) {
+        const out = new Uint8Array(lossless);
+        return { fit: true, bytes: out.buffer, q: null, colors: null, mode: 'lossless', chroma: 'lossless', steps, width: dims.width, height: dims.height };
+      }
+
+      const dec = pngU8 ? pngDec.decode(pngU8) : { data: new Uint8ClampedArray(rgbaBuf), width: inW, height: inH };
+      const width = dec.width, height = dec.height;
+      const { cleanRgba, hasZeroAlpha, samplePc } = prepareRgbaAndSample(imgQ, dec.data, width, height);
+      let minBytes = lossless.byteLength;
+
+      const encodePalette = (colors, dither) => {
+        const pal = imgQ.buildPaletteSync([samplePc], { paletteQuantization: 'wuquant', colorDistanceFormula: 'pngquant', colors });
+        const qRgba = fastDither(cleanRgba, width, height, pal.getPointContainer().toUint8Array(), dither, hasZeroAlpha);
+        return oxiMod.optimise_raw(qRgba, width, height, 2, false, true);
+      };
+
+      const p256 = encodePalette(256, 1.0);
+      steps++; stepProg(steps, 6);
+      if (p256.byteLength < minBytes) minBytes = p256.byteLength;
+      if (p256.byteLength <= maxBytes) {
+        const out = new Uint8Array(p256);
+        return { fit: true, bytes: out.buffer, q: null, colors: 256, mode: 'quantised', chroma: '256c', steps, width, height };
+      }
+
+      const p16 = encodePalette(16, 0.85);
+      steps++; stepProg(steps, 6);
+      if (p16.byteLength < minBytes) minBytes = p16.byteLength;
+      if (p16.byteLength > maxBytes) {
+        return { fit: false, smallestBytes: minBytes, smallestKB: Math.ceil(minBytes / 1000), colors: null, mode: 'quantised', chroma: 'palette', steps, width, height };
+      }
+
+      let best = new Uint8Array(p16), bestColors = 16, lo = 0, hi = PNG_LADDER.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const c = PNG_LADDER[mid];
+        const p = encodePalette(c, c >= 64 ? 1.0 : 0.85);
+        steps++; stepProg(steps, 6);
+        if (p.byteLength < minBytes) minBytes = p.byteLength;
+        if (p.byteLength <= maxBytes) {
+          best = new Uint8Array(p); bestColors = c; lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return { fit: true, bytes: best.buffer, q: null, colors: bestColors, mode: 'quantised', chroma: bestColors + 'c', steps, width, height };
+    }
+
+    self.onmessage = async (ev) => {
+      const { jobId, fmt, kb, skip, modSpecs, pngBuf, rgbaBuf, width: inW, height: inH } = ev.data;
+      try {
+        const loadedMods = {};
+        for (const key of Object.keys(modSpecs)) {
+          loadedMods[key] = await ensureMod(key, modSpecs[key]);
+        }
+        const loadedKeys = Object.keys(mods);
+        const stepProg = (step, est) => self.postMessage({ jobId, type: 'progress', p: Math.min(0.95, step / est) });
+        const maxBytes = Math.floor(kb * 1000);
+        let res;
+
+        if (fmt === 'PNG') {
+          res = encodePng(loadedMods.OXIPNG, loadedMods.PNG_DEC, loadedMods.IMAGEQ, pngBuf, rgbaBuf, inW, inH, maxBytes, skip, stepProg);
+        } else {
+          let pixels, width, height;
+          if (pngBuf) {
+            if (fmt === 'WEBP' && loadedMods.PNG_DEC) {
+              const dec = loadedMods.PNG_DEC.decode(new Uint8Array(pngBuf));
+              pixels = dec.data; width = dec.width; height = dec.height;
+            } else {
+              const dec = await decodePngOnCanvas(pngBuf, fmt === 'JPG');
+              pixels = fmt === 'JPG' ? flattenOntoWhite(dec.rgba) : dec.rgba;
+              width = dec.width; height = dec.height;
+            }
+          } else {
+            const raw = new Uint8Array(rgbaBuf);
+            pixels = fmt === 'JPG' ? flattenOntoWhite(raw) : raw;
+            width = inW; height = inH;
           }
-          self.postMessage({ jobId, type: 'done', fit: true, bytes: best.buffer, q: bestQ, chroma: '420', steps, width, height }, [best.buffer]);
-          return;
+          res = fmt === 'JPG'
+            ? encodeJpg(loadedMods.MOZ, pixels, width, height, maxBytes, skip, stepProg)
+            : encodeWebp(loadedMods.WEBP, pixels, width, height, maxBytes, skip, stepProg);
         }
 
-        if (fmt === 'WEBP') {
-          let best = null, bestQ = null, minBytes = Infinity, lo = 1, hi = 100;
-          while (lo <= hi) {
-            const q = (lo + hi) >> 1;
-            const v = mod.encode(pixels, width, height, Object.assign({}, WEBP_BASE, { quality: q }));
-            steps++; stepProg(steps, 8);
-            if (v && v.byteLength < minBytes) minBytes = v.byteLength;
-            if (v && v.byteLength <= maxBytes) { best = new Uint8Array(v); bestQ = q; lo = q + 1; }
-            else hi = q - 1;
-          }
-          if (!best) {
-            self.postMessage({ jobId, type: 'done', fit: false, smallestBytes: minBytes, smallestKB: Math.ceil(minBytes / 1000), chroma: '420', steps, width, height });
-            return;
-          }
-          self.postMessage({ jobId, type: 'done', fit: true, bytes: best.buffer, q: bestQ, chroma: '420', steps, width, height }, [best.buffer]);
-          return;
-        }
-
-        throw new Error('Unsupported format: ' + fmt);
+        const msg = Object.assign({ jobId, type: 'done', loadedKeys }, res);
+        const transfer = res.bytes ? [res.bytes] : [];
+        self.postMessage(msg, transfer);
       } catch (err) {
-        self.postMessage({ jobId, type: 'error', message: String(err && err.message || err) });
+        self.postMessage({ jobId, type: 'error', loadedKeys: Object.keys(mods), message: String(err && err.message || err) });
       }
     };
   `;
@@ -400,13 +629,13 @@
       const m = ev.data;
       const job = slot.active;
       if (!job || m.jobId !== job.jobId) return;
+      if (Array.isArray(m.loadedKeys)) m.loadedKeys.forEach((k) => slot.loaded.add(k));
       if (m.type === 'progress') {
         if (job.onProgress) job.onProgress(m.p);
         return;
       }
       slot.active = null;
       if (m.type === 'done') {
-        slot.loaded.add(job.fmt);
         const res = Object.assign({}, m);
         if (res.bytes) res.bytes = new Uint8Array(res.bytes);
         job.resolve(res);
@@ -429,19 +658,25 @@
   async function dispatch(slot, job) {
     slot.active = job;
     try {
-      const spec = codecSpec(job.fmt);
-      let wasmBuf = null;
-      if (!slot.loaded.has(job.fmt)) {
-        const shared = await fetchWasmOnce(spec.wasmUrl);
-        wasmBuf = shared.slice(0);
-      }
-      const msg = { jobId: job.jobId, fmt: job.fmt, kb: job.kb, skip: !!job.skip, jsUrl: spec.jsUrl, wasmBuf };
+      const hasPngBuf = !!job.pngBuf && (job.fmt !== 'JPG' || canWorkerDecode);
+      const keys = neededModules(job.fmt, hasPngBuf);
+      const modSpecs = {};
       const transfer = [];
-      if (wasmBuf) transfer.push(wasmBuf);
+      for (const key of keys) {
+        const spec = MODULES[key];
+        let wasmBuf = null;
+        if (spec.wasmUrl && !slot.loaded.has(key)) {
+          wasmBuf = (await fetchWasmOnce(spec.wasmUrl)).slice(0);
+          transfer.push(wasmBuf);
+        }
+        modSpecs[key] = { jsUrl: spec.jsUrl, wasmBuf };
+      }
+
+      const msg = { jobId: job.jobId, fmt: job.fmt, kb: job.kb, skip: !!job.skip, modSpecs };
       if (job.rgbaBuf) {
         msg.rgbaBuf = job.rgbaBuf; msg.width = job.width; msg.height = job.height;
         transfer.push(job.rgbaBuf);
-      } else if (canWorkerDecode) {
+      } else if (hasPngBuf) {
         msg.pngBuf = job.pngBuf;
         transfer.push(job.pngBuf);
       } else {
@@ -465,10 +700,16 @@
     }
   }
 
-  // encodeStill({ fmt: 'JPG'|'WEBP', kb, skip, pngBytes?, imageData? }, onProgress?)
+  // encodeStill({ fmt: 'JPG'|'PNG'|'WEBP', kb, skip, pngBytes?, imageData? }, onProgress?)
   function encodeStill(opts, onProgress) {
     return new Promise((resolve, reject) => {
       const fmt = String(opts.fmt || 'JPG').toUpperCase();
+      if (fmt === 'PNG' && opts.skip && opts.pngBytes) {
+        const u8 = opts.pngBytes instanceof Uint8Array ? new Uint8Array(opts.pngBytes) : new Uint8Array(opts.pngBytes);
+        const dims = readPngDims(u8);
+        resolve({ fit: true, bytes: u8, q: null, colors: null, mode: 'raw', chroma: 'lossless', steps: 0, width: dims.width, height: dims.height });
+        return;
+      }
       const job = { jobId: nextJobId++, fmt, kb: opts.kb, skip: !!opts.skip, onProgress, resolve, reject };
       if (opts.imageData) {
         const d = opts.imageData.data;
@@ -521,7 +762,7 @@
   var FF_TRANSFER = { 1: 'bt709', 4: 'gamma22', 5: 'gamma28', 6: 'smpte170m', 7: 'smpte240m', 8: 'linear', 11: 'iec61966-2-4', 13: 'iec61966-2-1', 14: 'bt2020-10', 15: 'bt2020-12', 16: 'smpte2084', 18: 'arib-std-b67' };
   var FF_MATRIX = { 0: 'gbr', 1: 'bt709', 4: 'fcc', 5: 'bt470bg', 6: 'smpte170m', 7: 'smpte240m', 8: 'ycgco', 9: 'bt2020nc', 10: 'bt2020c' };
 
-  function parseAvcCSpsColor(avcC) {
+  function parseAvcCSpsInfo(avcC) {
     if (!avcC || avcC.length < 8 || !(avcC[5] & 0x1f)) return null;
     var spsLen = (avcC[6] << 8) | avcC[7];
     if (8 + spsLen > avcC.length || spsLen < 4) return null;
@@ -555,14 +796,108 @@
     if (!bits(1)) bits(1);
     bits(1);
     if (bits(1)) { ue(); ue(); ue(); ue(); }
-    if (!bits(1)) return null; // vui_parameters_present_flag
+    var vuiPos = bp;
+    var vuiPresent = bits(1);
+    if (!vuiPresent) return { spsLen: spsLen, rbsp: rbsp, vuiPresent: false, vuiPos: vuiPos };
     if (bits(1) && bits(8) === 255) bits(32);
     if (bits(1)) bits(1);
-    if (!bits(1)) return null; // video_signal_type_present_flag
+    var vstPos = bp;
+    var vstPresent = bits(1);
+    if (!vstPresent) return { spsLen: spsLen, rbsp: rbsp, vuiPresent: true, vstPresent: false, vstPos: vstPos };
     bits(3);
+    var frPos = bp;
     var fullRange = !!bits(1);
-    if (!bits(1)) return { primaries: null, transfer: null, matrix: null, fullRange: fullRange };
-    return { primaries: bits(8), transfer: bits(8), matrix: bits(8), fullRange: fullRange };
+    var cdPos = bp;
+    var cdPresent = bits(1);
+    if (!cdPresent) return { spsLen: spsLen, rbsp: rbsp, vuiPresent: true, vstPresent: true, frPos: frPos, cdPos: cdPos, cdPresent: false, primaries: null, transfer: null, matrix: null, fullRange: fullRange };
+    var primPos = bp;
+    return { spsLen: spsLen, rbsp: rbsp, vuiPresent: true, vstPresent: true, frPos: frPos, cdPos: cdPos, cdPresent: true, primPos: primPos, primaries: bits(8), transfer: bits(8), matrix: bits(8), fullRange: fullRange };
+  }
+
+  function parseAvcCSpsColor(avcC) {
+    var s = parseAvcCSpsInfo(avcC);
+    if (!s || !s.vstPresent) return null;
+    return { primaries: s.primaries, transfer: s.transfer, matrix: s.matrix, fullRange: s.fullRange };
+  }
+
+  // Rewrite colour_primaries / transfer_characteristics / matrix_coefficients / video_full_range_flag in avcC SPS VUI
+  // so the H.264 stream VUI always matches the source colour tags and the MP4 colr box (even when VideoToolbox coerces VUI).
+  function patchAvcCSpsColor(avcC, c, outFullRange) {
+    if (!hasColorTags(c)) return avcC;
+    var s = parseAvcCSpsInfo(avcC);
+    if (!s) return avcC;
+    var prim = c.primaries != null ? c.primaries : 2;
+    var trc = c.transfer != null ? c.transfer : 2;
+    var mat = c.matrix != null && c.matrix !== 0 ? c.matrix : (c.matrix === 0 ? 1 : 2);
+    var fr = (outFullRange != null ? !!outFullRange : !!c.fullRange) ? 1 : 0;
+    var rbsp = s.rbsp.slice();
+
+    function getBit(arr, pos) { return (arr[pos >> 3] >> (7 - (pos & 7))) & 1; }
+    function setBit(arr, pos, v) {
+      var mask = 1 << (7 - (pos & 7));
+      if (v) arr[pos >> 3] |= mask; else arr[pos >> 3] &= ~mask;
+    }
+    function setByteBits(arr, pos, val) {
+      for (var k = 0; k < 8; k++) setBit(arr, pos + k, (val >> (7 - k)) & 1);
+    }
+    function spliceRbspBits(arr, pos, replaceLen, insBits) {
+      var payloadBits = arr.length * 8;
+      while (payloadBits > 0 && !getBit(arr, payloadBits - 1)) payloadBits--;
+      if (payloadBits > 0) payloadBits--; // strip rbsp_stop_one_bit
+      var outBits = [];
+      for (var k = 0; k < pos; k++) outBits.push(getBit(arr, k));
+      for (var k = 0; k < insBits.length; k++) outBits.push(insBits[k]);
+      for (var k = pos + replaceLen; k < payloadBits; k++) outBits.push(getBit(arr, k));
+      outBits.push(1); // rbsp_stop_one_bit
+      while (outBits.length & 7) outBits.push(0);
+      var outArr = new Array(outBits.length >> 3);
+      for (var b = 0; b < outArr.length; b++) {
+        var v = 0;
+        for (var j = 0; j < 8; j++) v = (v << 1) | outBits[b * 8 + j];
+        outArr[b] = v;
+      }
+      return outArr;
+    }
+    function pushByteBits(arr, val) { for (var k = 7; k >= 0; k--) arr.push((val >> k) & 1); }
+
+    if (s.vuiPresent && s.vstPresent && s.cdPresent) {
+      setBit(rbsp, s.frPos, fr);
+      setByteBits(rbsp, s.primPos, prim);
+      setByteBits(rbsp, s.primPos + 8, trc);
+      setByteBits(rbsp, s.primPos + 16, mat);
+    } else if (s.vuiPresent && s.vstPresent && !s.cdPresent) {
+      setBit(rbsp, s.frPos, fr);
+      var ins = [1];
+      pushByteBits(ins, prim); pushByteBits(ins, trc); pushByteBits(ins, mat);
+      rbsp = spliceRbspBits(rbsp, s.cdPos, 1, ins);
+    } else if (s.vuiPresent && !s.vstPresent) {
+      var ins = [1, 1, 0, 1, fr, 1]; // video_signal_type_present=1, video_format=5, full_range, colour_desc_present=1
+      pushByteBits(ins, prim); pushByteBits(ins, trc); pushByteBits(ins, mat);
+      rbsp = spliceRbspBits(rbsp, s.vstPos, 1, ins);
+    } else {
+      // No VUI at all: append minimal VUI with aspect=0, overscan=0, video_signal_type=1, format=5, fr, cd=1, p/t/m, and rest=0
+      var ins = [1, 0, 0, 1, 1, 0, 1, fr, 1];
+      pushByteBits(ins, prim); pushByteBits(ins, trc); pushByteBits(ins, mat);
+      ins.push(0, 0, 0, 0, 0, 0); // chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0, bitstream_restriction=0
+      rbsp = spliceRbspBits(rbsp, s.vuiPos, 1, ins);
+    }
+
+    // Re-apply H.264 NAL emulation prevention (00 00 00..03 -> 00 00 03 00..03)
+    var esc = [avcC[8]], zeros = 0;
+    for (var i = 0; i < rbsp.length; i++) {
+      var b = rbsp[i];
+      if (zeros >= 2 && b <= 3) { esc.push(3); zeros = 0; }
+      esc.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    var tail = avcC.subarray(8 + s.spsLen);
+    var out = new Uint8Array(8 + esc.length + tail.length);
+    out.set(avcC.subarray(0, 6), 0);
+    out[6] = (esc.length >> 8) & 255;
+    out[7] = esc.length & 255;
+    out.set(esc, 8);
+    out.set(tail, 8 + esc.length);
+    return out;
   }
 
   function validPT(v) { return v != null && v !== 0 && v !== 2 ? v : null; }
@@ -773,14 +1108,25 @@
     var encoder = new VideoEncoder({
       output: function (c, m) {
         if (m && m.decoderConfig) {
-          if (m.decoderConfig.colorSpace && m.decoderConfig.colorSpace.fullRange != null) {
-            outFullRange = !!m.decoderConfig.colorSpace.fullRange;
+          var dc = Object.assign({}, m.decoderConfig);
+          if (dc.colorSpace && dc.colorSpace.fullRange != null) {
+            outFullRange = !!dc.colorSpace.fullRange;
           }
-          if (!hasColorTags(srcColor)) {
-            var dc = Object.assign({}, m.decoderConfig);
+          if (hasColorTags(srcColor)) {
+            var fr = outFullRange != null ? outFullRange : (direct ? false : !!(srcColor && srcColor.fullRange));
+            if (dc.description) {
+              var descU8 = dc.description instanceof ArrayBuffer
+                ? new Uint8Array(dc.description)
+                : new Uint8Array(dc.description.buffer, dc.description.byteOffset, dc.description.byteLength);
+              dc.description = patchAvcCSpsColor(descU8, srcColor, fr);
+            }
+            if (!dc.colorSpace) {
+              dc.colorSpace = toWebCodecsColorSpace(srcColor, true) || { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'bt709', fullRange: fr };
+            }
+          } else {
             delete dc.colorSpace;
-            m = Object.assign({}, m, { decoderConfig: dc });
           }
+          m = Object.assign({}, m, { decoderConfig: dc });
         }
         muxer.addVideoChunk(c, m);
       },
@@ -993,7 +1339,7 @@
       setScale.value = scale == null ? '' : String(scale);
       setKb.value = kb == null ? '' : String(kb);
       setKb.placeholder = kb == null ? 'Mixed' : '';
-      setKb.disabled = fmt === 'PNG';
+      setKb.disabled = false;
     }
 
     function applySetting(key, value) {
@@ -1022,12 +1368,11 @@
         list.innerHTML = s.map((i) => {
           const e = eff(i.id), o = over[i.id] || {};
           const fmts = ['JPG', 'PNG', 'WEBP'].map((f) => `<option${f === e.fmt ? ' selected' : ''}>${f}</option>`).join('');
-          const isPng = e.fmt === 'PNG';
           return `<div class="row editable${sel.has(i.id) ? ' sel' : ''}" data-id="${esc(i.id)}">
             <input type="checkbox" class="inc" aria-label="Include ${esc(i.name)}"${inc(i.id) ? ' checked' : ''}>
             <span class="nm"><span class="n">${esc(i.name)}</span><span class="d">${i.width}×${i.height}${e.scale !== 1 ? ' · ' + e.scale + 'x' : ''}</span></span>
             <select class="mini fmt${o.fmt ? ' ov' : ''}" aria-label="${esc(i.name)} format">${fmts}</select>
-            <label class="kb"><input class="mini kbi${o.kb != null && !isPng ? ' ov' : ''}" type="text" inputmode="numeric" aria-label="${esc(i.name)} max KB" value="${isPng ? '' : e.kb}"${isPng ? ' disabled placeholder="–"' : ''}>KB</label>
+            <label class="kb"><input class="mini kbi${o.kb != null ? ' ov' : ''}" type="text" inputmode="numeric" aria-label="${esc(i.name)} max KB" value="${e.kb}">KB</label>
           </div>`;
         }).join('');
       }
@@ -1192,38 +1537,16 @@
       return true;
     }
 
-    async function loadImg(blob) {
-      const url = URL.createObjectURL(blob);
-      try {
-        const img = new Image();
-        img.src = url;
-        await img.decode();
-        return img;
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-    }
-    async function pngIndexed256(pngU8) {
-      const img = await loadImg(new Blob([pngU8], { type: 'image/png' }));
-      const c = document.createElement('canvas');
-      c.width = img.width; c.height = img.height;
-      const ctx = c.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-      const rgba = ctx.getImageData(0, 0, c.width, c.height).data;
-      return new Blob([UPNG.encode([rgba.buffer], c.width, c.height, 256)], { type: 'image/png' });
-    }
-
     async function processImage(r, settings, skip, onStep) {
       const fmt = settings.format;
       const pngU8 = r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes);
-      if (fmt === 'PNG') {
-        if (skip) return { fit: true, blob: new Blob([pngU8], { type: 'image/png' }), q: null };
-        return { fit: true, blob: await pngIndexed256(pngU8), q: null };
+      if (fmt === 'PNG' && skip) {
+        return { fit: true, blob: new Blob([pngU8], { type: 'image/png' }), q: null, colors: null };
       }
       const res = await window.CEStillEncoder.encodeStill({ fmt, kb: settings.kb, skip, pngBytes: pngU8 }, onStep);
       if (!res.fit) return { fit: false, smallestKB: res.smallestKB };
-      const mime = fmt === 'JPG' ? 'image/jpeg' : 'image/webp';
-      return { fit: true, blob: new Blob([res.bytes], { type: mime }), q: res.q };
+      const mime = fmt === 'JPG' ? 'image/jpeg' : (fmt === 'PNG' ? 'image/png' : 'image/webp');
+      return { fit: true, blob: new Blob([res.bytes], { type: mime }), q: res.q, colors: res.colors };
     }
 
     async function finishImages() {
@@ -1257,7 +1580,7 @@
         }
       }));
 
-      const outs = [], notes = [];
+      const outs = [], cantFitNotes = [], lowQNotes = [];
       let cantFitCount = 0, lowQCount = 0;
       for (let k = 0; k < totalItems; k++) {
         const s = slots[k];
@@ -1266,13 +1589,16 @@
         const { r, settings, res } = s;
         if (!res.fit) {
           cantFitCount++;
-          notes.push(`${r.name}: Can't fit ${settings.kb} KB. Smallest possible: ${res.smallestKB} KB. Raise the max size.`);
+          cantFitNotes.push(`${r.name}: Can't fit ${settings.kb} KB. Smallest possible: ${res.smallestKB} KB. Raise the max size.`);
           continue;
         }
         outs.push({ id: r.id, name: `${r.name}.${settings.format.toLowerCase()}`, blob: res.blob });
         if (!skip && res.q != null && res.q < 50) {
           lowQCount++;
-          notes.push(`${r.name}: Low quality (q${res.q}). Fits ${settings.kb} KB, but check it before sending.`);
+          lowQNotes.push(`${r.name}: Low quality (q${res.q}). Fits ${settings.kb} KB, but check it before sending.`);
+        } else if (!skip && res.colors != null && res.colors < 64) {
+          lowQCount++;
+          lowQNotes.push(`${r.name}: Low quality (${res.colors} colours). Fits ${settings.kb} KB, but check it before sending.`);
         }
       }
 
@@ -1306,7 +1632,7 @@
       const summary = outs.length
         ? `${outs.length === 1 ? filename + ' · ' : ''}${kbDecimal(total)}${outs.length > 1 ? ' total' : ''}${skip ? ' · not optimised' : ''}`
         : (cantFitCount ? '' : (imgErrors[0] || ''));
-      const allDetails = notes.concat(imgErrors.map((e) => 'Failed: ' + e));
+      const allDetails = cantFitNotes.concat(lowQNotes, imgErrors.map((e) => 'Failed: ' + e));
 
       showCard($('imgCard'), {
         ok: outs.length > 0 && !hasWarn,
@@ -1318,7 +1644,9 @@
       });
       if (allMode) {
         allImages = outs.map((o) => ({ name: o.name, data: o.blob }));
-        allImgErrors = allDetails.slice();
+        allImgFailed = cantFitCount + imgErrors.length;
+        allImgLowQ = lowQCount;
+        allImgNotes = allDetails.slice();
         setTab('video');
         if (!startVideo()) finishAll([]);
         return;
@@ -1345,10 +1673,10 @@
     }
 
     // ---------- export all (images, then video, into one download) ----------
-    let allMode = false, allImages = [], allImgErrors = [];
+    let allMode = false, allImages = [], allImgFailed = 0, allImgLowQ = 0, allImgNotes = [];
     document.querySelectorAll('.allbtn').forEach((b) => { b.onclick = () => {
       if (busy) return;
-      allMode = true; allImages = []; allImgErrors = [];
+      allMode = true; allImages = []; allImgFailed = 0; allImgLowQ = 0; allImgNotes = [];
       $('imgCard').hidden = true; $('vidCard').hidden = true;
       setTab('images');
       if (!startImages()) { setTab('video'); if (!startVideo()) allMode = false; }
@@ -1366,7 +1694,7 @@
         filename = `${projectName}-export-${stamp()}.zip`;
       }
       if (blob) saveWhenVisible(blob, filename);
-      return { blob, filename, imgCount: allImages.length, imgErrors: allImgErrors };
+      return { blob, filename, imgCount: allImages.length, imgFailed: allImgFailed, imgLowQ: allImgLowQ, imgNotes: allImgNotes };
     }
 
     async function finalizeVideo() {
@@ -1410,18 +1738,28 @@
       busy = false; done.video = n > 0;
       $('vidBar').hidden = true; $('vidStatus').textContent = '';
       if (combined) {
-        const ni = combined.imgCount, fi = combined.imgErrors.length, nf = ni + n, ff = fi + failed;
+        const ni = combined.imgCount, nf = ni + n, ff = combined.imgFailed + failed, lw = combined.imgLowQ;
+        const hasCombinedWarn = ff > 0 || lw > 0;
         const parts = [ni ? plural(ni, 'image') : '', n ? plural(n, FI.label) : ''].filter(Boolean).join(' + ');
         const cTotal = combined.blob ? combined.blob.size : 0;
+        let cHeadline;
+        if (nf) {
+          const hp = [`${plural(nf, 'file')} ready for export`];
+          if (ff) hp.push(`${ff} failed`);
+          else if (lw) hp.push(`${lw} low quality`);
+          cHeadline = hp.join(', ');
+        } else {
+          cHeadline = 'Export failed';
+        }
         showCard($('vidCard'), {
-          ok: nf > 0 && !ff,
-          headline: nf ? `${plural(nf, 'file')} ready for export${ff ? `, ${ff} failed` : ''}` : 'Export failed',
+          ok: nf > 0 && !hasCombinedWarn,
+          headline: cHeadline,
           summary: nf ? `${parts} · ${combined.filename} · ${mb(cTotal)}` : '',
           blob: combined.blob, filename: combined.filename,
-          details: (fi ? combined.imgErrors.join('\n') + '\n' : '') + lines.join('\n'),
-          openDetails: ff > 0
+          details: (combined.imgNotes.length ? combined.imgNotes.join('\n') + '\n' : '') + lines.join('\n'),
+          openDetails: hasCombinedWarn
         });
-        toFigma({ type: 'video-finished', message: nf ? `${plural(nf, 'file')} ready for export (if nothing downloaded, click Download in CompressExpress Motion)` : 'Export failed', error: !(nf && !ff) });
+        toFigma({ type: 'video-finished', message: nf ? `${cHeadline} (if nothing downloaded, click Download in CompressExpress Motion)` : 'Export failed', error: !(nf && !ff) });
         renderAll();
         return;
       }
